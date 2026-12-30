@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=kaliControl
+GenericName=Control Center
+Comment=Performance, network, security and tools for Kali Linux
+Exec=kalicontrol
+Icon=kalicontrol
+Terminal=false
+Categories=System;
+Keywords=kali;performance;battery;firewall;services;
+StartupWMClass=kalicontrol

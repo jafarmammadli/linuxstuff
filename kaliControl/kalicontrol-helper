@@ -1,0 +1,257 @@
+#!/usr/bin/python3 -I
+"""kaliControl privileged helper.
+
+The GUI never runs as root. Anything needing root goes through this script,
+which only accepts the actions in ACTIONS and validates every argument.
+Commands are always run as argument lists, never through a shell.
+"""
+import glob
+import os
+import re
+import subprocess
+import sys
+
+os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C.UTF-8"
+
+CPU = "/sys/devices/system/cpu"
+SYSCTL_FILE = "/etc/sysctl.d/95-kalicontrol.conf"
+FW_STATE = "/run/kalicontrol/firewall"
+# key -> (allowed values, survives reboot?)
+SYSCTLS = {
+    "net.ipv4.ip_forward": (("0", "1"), True),
+    "net.ipv4.icmp_echo_ignore_all": (("0", "1"), True),
+    "kernel.yama.ptrace_scope": (("0", "1"), True),
+    "kernel.kptr_restrict": (("0", "1"), True),
+    "kernel.dmesg_restrict": (("0", "1"), True),
+    # Turning ASLR off is a lab setting: never let it outlive a reboot.
+    "kernel.randomize_va_space": (("0", "2"), False),
+}
+
+
+class Bad(Exception):
+    pass
+
+
+def need(cond, msg):
+    if not cond:
+        raise Bad(msg)
+
+
+def sh(*cmd, check=True, **kw):
+    r = subprocess.run(cmd, **kw)
+    if check and r.returncode:
+        raise Bad(f"{os.path.basename(cmd[0])} failed (exit {r.returncode})")
+    return r
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def on_off(v):
+    need(v in ("on", "off"), "expected on or off")
+    return v == "on"
+
+
+def turbo(v):
+    on = on_off(v)
+    if os.path.exists(f"{CPU}/intel_pstate/no_turbo"):
+        write(f"{CPU}/intel_pstate/no_turbo", 0 if on else 1)
+    elif os.path.exists(f"{CPU}/cpufreq/boost"):
+        write(f"{CPU}/cpufreq/boost", 1 if on else 0)
+    else:
+        raise Bad("turbo control is not supported on this CPU")
+
+
+def max_perf(v):
+    need(re.fullmatch(r"\d{2,3}", v) and 20 <= int(v) <= 100, "limit must be 20-100")
+    p = f"{CPU}/intel_pstate/max_perf_pct"
+    if os.path.exists(p):
+        return write(p, v)
+    paths = glob.glob(f"{CPU}/cpu[0-9]*/cpufreq/scaling_max_freq")
+    need(paths, "CPU speed limit is not supported here")
+    for p in paths:
+        with open(p.replace("scaling_max", "cpuinfo_max")) as f:
+            write(p, int(f.read()) * int(v) // 100)
+
+
+def _ideapad(name, v):
+    found = glob.glob(f"/sys/bus/platform/drivers/ideapad_acpi/*/{name}")
+    need(found, f"{name} is not supported on this laptop")
+    write(found[0], 1 if on_off(v) else 0)
+
+
+def conservation(v):
+    _ideapad("conservation_mode", v)
+
+
+def fn_lock(v):
+    _ideapad("fn_lock", v)
+
+
+def service(action, name):
+    need(action in ("start", "stop", "restart", "enable", "disable"), "bad service action")
+    need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:_.@\\-]*\.service", name), "bad service name")
+    sh("systemctl", action, "--", name)
+
+
+def sysctl(key, value):
+    need(key in SYSCTLS, "setting not allowed")
+    allowed, persist = SYSCTLS[key]
+    need(value in allowed, "value not allowed")
+    write("/proc/sys/" + key.replace(".", "/"), value)
+    if not persist:
+        return
+    lines = []
+    if os.path.exists(SYSCTL_FILE):
+        with open(SYSCTL_FILE) as f:
+            lines = [l for l in f.read().splitlines()
+                     if l and not l.startswith("#") and l.split("=")[0].strip() != key]
+    with open(SYSCTL_FILE, "w") as f:
+        f.write("\n".join(["# Managed by kaliControl", *lines, f"{key} = {value}"]) + "\n")
+
+
+def parse_ports(text):
+    ports = [p for p in text.split(",") if p]
+    for p in ports:
+        need(re.fullmatch(r"\d{1,5}", p) and 1 <= int(p) <= 65535, f"bad port: {p}")
+    return sorted({int(p) for p in ports})
+
+
+def firewall_rules(ports):
+    allow = ""
+    if ports:
+        s = ", ".join(map(str, ports))
+        allow = f"tcp dport {{ {s} }} accept\n    udp dport {{ {s} }} accept"
+    return f"""table inet kalicontrol
+delete table inet kalicontrol
+table inet kalicontrol {{
+  chain input {{
+    type filter hook input priority 0; policy drop;
+    iif lo accept
+    ct state established,related accept
+    ct state invalid drop
+    meta l4proto ipv6-icmp accept
+    udp dport {{ 68, 546 }} accept
+    {allow}
+  }}
+}}
+"""
+
+
+def firewall(v, ports=""):
+    if on_off(v):
+        ports = parse_ports(ports)
+        sh("nft", "-f", "-", input=firewall_rules(ports), text=True)
+        os.makedirs(os.path.dirname(FW_STATE), mode=0o755, exist_ok=True)
+        write(FW_STATE, ",".join(map(str, ports)))
+        os.chmod(FW_STATE, 0o644)
+    else:
+        sh("nft", "-f", "-", input="table inet kalicontrol\ndelete table inet kalicontrol\n", text=True)
+        if os.path.exists(FW_STATE):
+            os.unlink(FW_STATE)
+
+
+def _iface(name, wireless=False):
+    need(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name) and name not in (".", "..", "lo"), "bad interface")
+    need(os.path.exists(f"/sys/class/net/{name}/device"), "not a physical network interface")
+    if wireless:
+        need(os.path.exists(f"/sys/class/net/{name}/phy80211"), "not a Wi-Fi interface")
+    return name
+
+
+def mac(iface, action):
+    _iface(iface)
+    need(action in ("random", "reset"), "bad MAC action")
+    sh("ip", "link", "set", "dev", iface, "down")
+    try:
+        sh("macchanger", "-r" if action == "random" else "-p", iface)
+    finally:
+        sh("ip", "link", "set", "dev", iface, "up")
+
+
+def monitor(iface, v):
+    _iface(iface, wireless=True)
+    on = on_off(v)
+    if on:
+        sh("nmcli", "device", "set", iface, "managed", "no", check=False)
+    try:
+        sh("ip", "link", "set", "dev", iface, "down")
+        try:
+            sh("iw", "dev", iface, "set", "type", "monitor" if on else "managed")
+        finally:
+            sh("ip", "link", "set", "dev", iface, "up")
+    except Bad:
+        # Never strand the user offline if the driver refuses.
+        sh("nmcli", "device", "set", iface, "managed", "yes", check=False)
+        raise
+    if not on:
+        sh("nmcli", "device", "set", iface, "managed", "yes", check=False)
+
+
+def hostname(name):
+    need(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", name),
+         "use lowercase letters, digits and dashes")
+    with open("/etc/hosts") as f:
+        old = f.read()
+    sh("hostnamectl", "set-hostname", name)
+    # The name must be in /etc/hosts, otherwise sudo complains about an unknown host.
+    if any(name in l.split("#")[0].split()[1:] for l in old.splitlines() if l.startswith("127.")):
+        return
+    line = f"127.0.1.1\t{name}"
+    new, n = re.subn(r"(?m)^127\.0\.1\.1\b.*$", line, old)
+    write("/etc/hosts", new if n else old.rstrip("\n") + "\n" + line + "\n")
+
+
+def apt(action, *pkgs):
+    os.environ["DEBIAN_FRONTEND"] = "noninteractive"
+    base = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Use-Pty=0"]
+    if action == "install":
+        need(pkgs, "no package given")
+        for p in pkgs:
+            need(re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", p), f"bad package name: {p}")
+        sh(*base, "install", "--", *pkgs)
+    else:
+        need(not pkgs, "unexpected argument")
+        cmds = {"update": "update", "upgrade": "full-upgrade",
+                "autoremove": "autoremove", "clean": "clean"}
+        need(action in cmds, "bad apt action")
+        sh(*base, cmds[action])
+
+
+def journal_vacuum():
+    sh("journalctl", "--rotate")
+    sh("journalctl", "--vacuum-size=50M")
+
+
+def kill(pid):
+    need(re.fullmatch(r"\d{1,8}", pid) and int(pid) > 1, "bad process id")
+    os.kill(int(pid), 15)
+
+
+ACTIONS = {
+    "turbo": turbo, "max-perf": max_perf, "conservation": conservation, "fn-lock": fn_lock,
+    "service": service, "sysctl": sysctl, "firewall": firewall, "mac": mac, "monitor": monitor,
+    "hostname": hostname, "apt": apt, "journal-vacuum": journal_vacuum, "kill": kill,
+}
+
+
+def main(argv):
+    try:
+        need(argv and argv[0] in ACTIONS, "unknown action")
+        need(os.geteuid() == 0, "must run as root")
+        ACTIONS[argv[0]](*argv[1:])
+    except (Bad, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except TypeError:
+        print("error: wrong number of arguments", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
