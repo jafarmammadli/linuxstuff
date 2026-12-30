@@ -1,6 +1,6 @@
 import sys
 
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtCore import QSettings, Qt, QThreadPool
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
@@ -94,4 +94,6 @@ def main():
     app = make_app(sys.argv)
     w = Window()
     w.show()
-    return app.exec()
+    code = app.exec()
+    QThreadPool.globalInstance().waitForDone(5000)  # let running reads finish before Qt goes away
+    return code

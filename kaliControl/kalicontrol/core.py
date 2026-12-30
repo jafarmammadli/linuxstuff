@@ -61,7 +61,10 @@ class _Job(QRunnable):
         except Exception as e:  # a failed reader must not take the app down
             print(f"kaliControl: background job failed: {e!r}", file=sys.stderr)
             result = None
-        self.sig.done.emit(result)
+        try:
+            self.sig.done.emit(result)
+        except RuntimeError:  # the app is shutting down
+            pass
 
 
 class _Receiver(QObject):
@@ -305,6 +308,19 @@ def set_refresh(d, rate):
 
 
 # ---------------------------------------------------------------- network
+def parse_channels(text):
+    """Usable 2.4 and 5 GHz channels from `iw phy <phy> channels`."""
+    found = re.findall(r"\* (\d+) MHz \[(\d+)\](.*)", text)
+    return [int(ch) for mhz, ch, rest in found if int(mhz) < 5950 and "disabled" not in rest]
+
+
+def monitor_channels(name):
+    """Returns (current channel, usable channels)."""
+    phy = read(f"/sys/class/net/{name}/phy80211/name")
+    m = re.search(r"channel (\d+) ", run("/usr/sbin/iw", "dev", name, "info")[1])
+    return int(m[1]) if m else None, parse_channels(run("/usr/sbin/iw", "phy", phy, "channels")[1])
+
+
 def interfaces():
     ok, out = run("ip", "-j", "addr")
     try:
@@ -322,8 +338,10 @@ def interfaces():
             "name": name, "wifi": wifi, "physical": os.path.exists(base + "/device"),
             "up": i.get("operstate") == "UP", "mac": i.get("address", ""),
             "spoofed": bool(i.get("permaddr")),
-            "monitor": wifi and read(base + "/type") == "803",
+            "monitor": wifi and read(base + "/type") == "803", "channel": None, "channels": [],
             "ip": next((a["local"] for a in i.get("addr_info", []) if a["family"] == "inet"), None)})
+        if res[-1]["monitor"]:
+            res[-1]["channel"], res[-1]["channels"] = monitor_channels(name)
     return res
 
 

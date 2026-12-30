@@ -82,6 +82,15 @@ class Network(ui.Page):
             state = "monitor mode" if n["monitor"] else n["ip"] or ("up" if n["up"] else "not connected")
             desc = f"{kind} · {state} · {n['mac']}" + (" (random)" if n["spoofed"] else "")
             items = []
+            if n["monitor"] and n["channels"]:
+                pick = ui.Combo()
+                pick.setAccessibleName("Channel")
+                for ch in n["channels"]:
+                    pick.addItem(f"Channel {ch}", ch)
+                pick.setCurrentIndex(pick.findData(n["channel"]))
+                pick.activated.connect(lambda i, n=n, p=pick: self.root(
+                    "channel", n["name"], str(p.itemData(i)), success=f"Listening on channel {p.itemData(i)}"))
+                items.append(pick)
             if n["physical"]:
                 items.append(ui.button("Restore MAC" if n["spoofed"] else "Random MAC", lambda n=n: self.mac(n)))
             if n["wifi"]:

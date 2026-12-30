@@ -20,7 +20,7 @@ To remove it, run `sudo ./install.sh --uninstall`.
 | Dashboard | Live CPU, temperature, memory, storage, network and power |
 | Performance | Quiet / Balanced / Performance, turbo boost, CPU speed limit, GPU state |
 | Battery & Display | Battery health, conservation mode, brightness, refresh rate, keyboard light, Fn lock |
-| Network | Wi-Fi, Bluetooth, random MAC, monitor mode, public IP |
+| Network | Wi-Fi, Bluetooth, random MAC, monitor mode with channel picker, public IP |
 | Security | Firewall with allowed ports, kernel hardening, IP forwarding, ASLR, open ports |
 | Services | Start, stop and enable services |
 | Processes | Search, sort and end processes |

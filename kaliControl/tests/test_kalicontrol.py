@@ -32,7 +32,7 @@ def no_side_effects(monkeypatch):
     ("apt", ("install", "-oAPT::x=y")), ("apt", ("install", "./evil.deb")), ("apt", ("install",)),
     ("apt", ("purge",)), ("apt", ("update", "x")),
     ("mac", ("../../etc", "random")), ("mac", ("lo", "random")), ("mac", ("..", "random")),
-    ("monitor", ("nope0", "on")), ("hostname", ("a b",)), ("hostname", ("-x",)), ("hostname", ("a\nb",)),
+    ("monitor", ("nope0", "on")), ("channel", ("nope0", "6")), ("hostname", ("a b",)), ("hostname", ("-x",)), ("hostname", ("a\nb",)),
     ("hostname", ("ab\n",)), ("max-perf", ("0",)), ("max-perf", ("101",)), ("turbo", ("yes",)),
     ("kill", ("1",)), ("kill", ("-1",)), ("firewall", ("on", "22;drop")), ("firewall", ("on", "70000")),
 ])
@@ -64,6 +64,12 @@ def test_xrandr():
                           "   1280x720      60.00  \n")
     assert (d["output"], d["mode"], d["current"]) == ("eDP-1", "1920x1080", "144.00")
     assert d["rates"] == ["144.00", "60.00", "59.97"]
+
+
+def test_channels():
+    text = ("\t* 2412 MHz [1] \n\t  Maximum TX power: 20.0 dBm\n\t* 2484 MHz [14] (disabled)\n"
+            "\t* 5180 MHz [36] \n\t* 5955 MHz [1] \n")
+    assert core.parse_channels(text) == [1, 36]
 
 
 def test_ss_marks_ports_reachable_if_any_address_is():
