@@ -21,29 +21,41 @@ def make_table(headers, stretch=0):
     t.setShowGrid(False)
     t.horizontalHeader().setHighlightSections(False)
     t.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    # Not ResizeToContents: Qt would measure every row again for each cell that changes.
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
     t.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
+    t.stretch, t.shown = stretch, []
     return t
 
 
 def fill(table, rows, key_col=0):
-    """Replace the rows but keep the user's selection and scroll position."""
+    """Show new rows, touching only what changed. Keeps the user's selection and scroll position."""
     sel = table.currentRow()
     key = table.item(sel, key_col).data(Qt.ItemDataRole.UserRole) if sel >= 0 else None
     pos = table.verticalScrollBar().value()
     table.setUpdatesEnabled(False)
     table.setRowCount(len(rows))
     pick = -1
-    for r, (rkey, cells) in enumerate(rows):
-        for c, cell in enumerate(cells):
-            text, color = cell if isinstance(cell, tuple) else (cell, None)
-            item = QTableWidgetItem(str(text))
-            item.setData(Qt.ItemDataRole.UserRole, rkey)
-            if color:
-                item.setForeground(ui.QColor(color))
-            table.setItem(r, c, item)
+    for r, row in enumerate(rows):
+        rkey, cells = row
         if key is not None and rkey == key:
             pick = r
+        if r < len(table.shown) and table.shown[r] == row:
+            continue
+        for c, cell in enumerate(cells):
+            text, color = cell if isinstance(cell, tuple) else (cell, None)
+            item = table.item(r, c)
+            if item is None:
+                item = QTableWidgetItem()
+                table.setItem(r, c, item)
+            item.setText(str(text))
+            item.setData(Qt.ItemDataRole.UserRole, rkey)
+            item.setData(Qt.ItemDataRole.ForegroundRole, ui.QColor(color) if color else None)
+    if table.shown != rows:
+        table.shown = rows
+        for c in range(table.columnCount()):
+            if c != table.stretch:
+                table.resizeColumnToContents(c)
     if pick >= 0:
         table.selectRow(pick)
     else:
@@ -170,7 +182,7 @@ class Processes(ui.Page):
         self.box.addLayout(row)
         self.table = make_table(["Name", "User", "CPU", "Memory", "PID"])
         self.box.addWidget(self.table, 1)
-        self.rows, self.procs = [], {}
+        self.rows = []
 
     def set_sort(self, k):
         self.sort = k
@@ -179,18 +191,14 @@ class Processes(ui.Page):
         self.show_rows()
 
     def read(self):
-        rows, seen = [], {}
-        for p in psutil.process_iter():
-            # Keep Process objects: psutil needs the previous sample for CPU usage.
-            p = self.procs.get(p.pid) if self.procs.get(p.pid) == p else p
-            seen[p.pid] = p
+        rows, cores = [], psutil.cpu_count() or 1
+        for p in psutil.process_iter():  # psutil reuses its Process objects, which cpu_percent() relies on
             try:
                 with p.oneshot():
                     rows.append({"pid": p.pid, "name": p.name(), "user": p.username(), "created": p.create_time(),
-                                 "cpu": p.cpu_percent() / (psutil.cpu_count() or 1), "mem": p.memory_info().rss})
+                                 "cpu": p.cpu_percent() / cores, "mem": p.memory_info().rss})
             except psutil.Error:
                 continue
-        self.procs = seen
         return rows
 
     def refresh(self):

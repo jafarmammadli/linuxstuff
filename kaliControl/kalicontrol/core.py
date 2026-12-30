@@ -1,5 +1,6 @@
 """System access: commands, background jobs and hardware readers. No UI here."""
 import configparser
+import functools
 import glob
 import json
 import os
@@ -117,6 +118,7 @@ def human(n, suffix="B"):
 
 
 # ---------------------------------------------------------------- CPU / GPU
+@functools.lru_cache(maxsize=None)
 def cpu_name():
     m = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo"))
     return re.sub(r"\((R|TM)\)|CPU|\s+@.*", "", m[1]).strip() if m else "Unknown CPU"
@@ -150,10 +152,24 @@ def cpu_limit():
 
 def power_profiles():
     """Returns (available profile names, active name)."""
+    # Ask the service directly: powerprofilesctl is a Python script that takes 20 times longer.
+    for name in ("org.freedesktop.UPower.PowerProfiles", "net.hadess.PowerProfiles"):
+        ok, out = run("busctl", "--json=short", "get-property", name, "/" + name.replace(".", "/"), name,
+                      "Profiles", "ActiveProfile")
+        if ok:
+            try:
+                return parse_profiles_json(out)
+            except (ValueError, KeyError, TypeError):
+                break
     ok, out = run("powerprofilesctl", "list")
     if not ok:
         return [], None
     return parse_profiles(out)
+
+
+def parse_profiles_json(text):
+    profiles, active = (json.loads(line)["data"] for line in text.splitlines())
+    return [p["Profile"]["data"] for p in profiles], active
 
 
 def parse_profiles(text):
@@ -161,17 +177,22 @@ def parse_profiles(text):
     return [n for _, n in found], next((n for star, n in found if star), None)
 
 
+@functools.lru_cache(maxsize=None)
+def _gpu_name(addr, vendor):
+    """Cached because it never changes, and because lspci can wake a sleeping GPU."""
+    ok, desc = run("lspci", "-s", addr)
+    name = desc.split(": ", 1)[-1] if ok and desc else addr
+    nice = re.search(r"\[([^\]]+)\]", name)
+    brand = {"0x10de": "NVIDIA ", "0x1002": "AMD "}.get(vendor, "")
+    return brand + nice[1] if nice else re.sub(r"Corporation |\(rev.*\)", "", name).strip()
+
+
 def gpus():
     out = []
     for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
         if not read(d + "/class").startswith("0x03"):
             continue
-        addr = os.path.basename(d)
-        ok, desc = run("lspci", "-s", addr)
-        name = desc.split(": ", 1)[-1] if ok and desc else addr
-        nice = re.search(r"\[([^\]]+)\]", name)
-        brand = {"0x10de": "NVIDIA ", "0x1002": "AMD "}.get(read(d + "/vendor"), "")
-        name = brand + nice[1] if nice else re.sub(r"Corporation |\(rev.*\)", "", name).strip()
+        name = _gpu_name(os.path.basename(d), read(d + "/vendor"))
         driver = os.path.basename(os.path.realpath(d + "/driver")) if os.path.exists(d + "/driver") else "none"
         panel = any(read(s) == "connected" for s in glob.glob(d + "/drm/card*/card*-eDP-*/status"))
         out.append({"name": name, "driver": driver, "panel": panel,
@@ -290,7 +311,7 @@ def parse_xrandr(text):
 def display():
     if os.environ.get("XDG_SESSION_TYPE") == "wayland":
         return None
-    ok, out = run("xrandr")
+    ok, out = run("xrandr", "--current")  # without --current it probes every video port again
     d = parse_xrandr(out) if ok else None
     if d:  # hide near-duplicates such as 59.93 / 59.96 / 60.00
         best = {}
@@ -403,9 +424,30 @@ def sysctl(key):
 
 
 # ---------------------------------------------------------------- services
+_unit_files = (None, "")  # (fingerprint, output) of the last list-unit-files
+
+
+def unit_files():
+    """Startup state of every service. Slow to ask for, so only asked again after a unit folder changed."""
+    global _unit_files
+    stamp = []
+    for base in ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system"):
+        for d in (base, *sorted(glob.glob(base + "/*.wants")), *sorted(glob.glob(base + "/*.requires"))):
+            try:
+                stamp.append((d, os.stat(d).st_mtime_ns))
+            except OSError:
+                pass
+    if _unit_files[0] != stamp:
+        ok, out = run("systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager")
+        if not ok:
+            return False, out
+        _unit_files = (stamp, out)
+    return True, _unit_files[1]
+
+
 def services():
     ok, units = run("systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain", "--no-pager")
-    ok2, files = run("systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager")
+    ok2, files = unit_files()
     if not (ok and ok2):
         return []
     res = {}

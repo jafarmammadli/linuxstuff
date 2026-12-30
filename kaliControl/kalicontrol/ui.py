@@ -1,4 +1,5 @@
 """Look and feel: colours, stylesheet, icons and the small set of widgets every page uses."""
+import functools
 from collections import deque
 
 from PyQt6.QtCore import (QByteArray, QEasingCurve, QPointF, QProcess, QPropertyAnimation, QRectF, QSize, Qt,
@@ -86,6 +87,7 @@ ICONS = {
 }
 
 
+@functools.lru_cache(maxsize=None)
 def icon(name, color=MUTED, size=20):
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size * 2}" height="{size * 2}" viewBox="0 0 24 24" '
            f'fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
@@ -491,7 +493,7 @@ class Page(QWidget):
         super().__init__()
         self.win = window
         self.setObjectName("page")
-        self.busy = False
+        self.busy = self.stale = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         body = QWidget()
@@ -528,13 +530,17 @@ class Page(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        self.refresh()
-        if self.interval:
-            self.timer.start(self.interval)
+        if not self.window().isMinimized():
+            self.resume()
 
     def hideEvent(self, e):
         self.timer.stop()
         super().hideEvent(e)
+
+    def resume(self):
+        self.refresh()
+        if self.interval:
+            self.timer.start(self.interval)
 
     def load(self, fn, show):
         """Read data in the background, at most one read at a time."""
@@ -544,7 +550,10 @@ class Page(QWidget):
 
         def done(result):
             self.busy = False
-            if result is not None:
+            if self.stale:  # read before the last change was made: showing it would flip the switch back
+                self.stale = False
+                self.refresh()
+            elif result is not None:
                 show(result)
         core.background(fn, done)
 
@@ -553,6 +562,7 @@ class Page(QWidget):
         def done(r):
             ok, msg = r or (False, "Something went wrong")
             self.win.toast.show_message(success if ok else msg, ok)
+            self.stale = self.busy
             (after or self.refresh)()
         core.background(fn, done)
 

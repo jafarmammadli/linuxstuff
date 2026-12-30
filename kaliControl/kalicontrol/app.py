@@ -1,6 +1,6 @@
 import sys
 
-from PyQt6.QtCore import QSettings, Qt, QThreadPool
+from PyQt6.QtCore import QEvent, QSettings, Qt, QThreadPool
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
@@ -39,7 +39,7 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         h.addWidget(self.stack, 1)
         self.toast = ui.Toast(root)
-        self.nav, self.pages = [], []
+        self.nav, self.pages = [], [None] * len(ALL)  # pages are built when first opened
         for i, cls in enumerate(ALL):
             b = QPushButton(ui.nav_icon(cls.icon), "  " + cls.title.replace("&", "&&"))
             b.setObjectName("nav")
@@ -50,9 +50,6 @@ class Window(QMainWindow):
             b.clicked.connect(lambda _, i=i: self.go(i))
             v.addWidget(b)
             self.nav.append(b)
-            page = cls(self)
-            self.pages.append(page)
-            self.stack.addWidget(page)
             QShortcut(QKeySequence(f"Ctrl+{(i + 1) % 10}"), self, activated=lambda i=i: self.go(i))
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
         v.addStretch()
@@ -64,7 +61,10 @@ class Window(QMainWindow):
 
     def go(self, i):
         self.nav[i].setChecked(True)
-        self.stack.setCurrentIndex(i)
+        if self.pages[i] is None:
+            self.pages[i] = ALL[i](self)
+            self.stack.addWidget(self.pages[i])
+        self.stack.setCurrentWidget(self.pages[i])
 
     def console(self, title, argv, done=None):
         d = ui.Console(self, title, argv, done)
@@ -74,6 +74,16 @@ class Window(QMainWindow):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.toast.place()
+
+    def changeEvent(self, e):
+        """Stop reading the system while minimized."""
+        super().changeEvent(e)
+        if e.type() != QEvent.Type.WindowStateChange or not (page := self.stack.currentWidget()):
+            return
+        if self.isMinimized():
+            page.timer.stop()
+        elif page.isVisible() and page.interval and not page.timer.isActive():
+            page.resume()
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())

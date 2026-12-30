@@ -1,6 +1,6 @@
 # linuxstuff
 
-Useful tools for Linux.
+Useful tools for Linux. Each one lives in its own folder with its own README.
 
 | Tool | What it does |
 |---|---|
